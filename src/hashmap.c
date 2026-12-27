@@ -277,7 +277,7 @@ static void hashmap_control_set(HashMapInternal* map, size_t idx, uint8_t h2, ui
     }
 }
 
-static bool hashmap_put_inner_displaced(
+static bool hashmap_put_inner_displaced_carrying(
     HashMapInternal* map,
     const void* key,
     const void* value,
@@ -419,6 +419,94 @@ static bool hashmap_put_inner_displaced(
     }
 }
 
+static inline void hashmap_shift_right(HashMapInternal* map, size_t first, size_t last) {
+    const size_t n = last - first;
+    if (n == 0)
+        return;
+    memmove(
+        map->data + ((first + 1) * map->slot_size),
+        map->data + (first * map->slot_size),
+        n * map->slot_size
+    );
+    memmove(map->control + first + 1, map->control + first, n);
+    memmove(map->distance + first + 1, map->distance + first, n);
+    for (size_t i = first + 1; i <= last; ++i)
+        ++map->distance[i];
+}
+
+static bool hashmap_put_inner_displaced(
+    HashMapInternal* map,
+    const void* key,
+    const void* value,
+    size_t idx,
+    uint8_t h2,
+    uint8_t distance,
+    bool reinserting
+) {
+    const size_t start = idx;
+    size_t end = hashmap_mod_capacity(map, start + 1);
+    size_t count = 1;
+    for (;;) {
+        uint64_t group;
+        memcpy(&group, map->control + end, sizeof group);
+        const size_t stop = hashmap_group_find_first_empty(group);
+        count += stop;
+        end = hashmap_mod_capacity(map, end + stop);
+        if (stop < HASHMAP_PROBE_GROUP_SIZE)
+            break;
+        if (count >= map->capacity)
+            exit(EXIT_FAILURE);
+    }
+
+    const size_t first_count = end > start ? end - start : map->capacity - start;
+    if (memchr(map->distance + start, HASHMAP_MAX_DISTANCE_ALLOWED, first_count) ||
+        (end < start && memchr(map->distance, HASHMAP_MAX_DISTANCE_ALLOWED, end)))
+        return hashmap_put_inner_displaced_carrying(
+            map,
+            key,
+            value,
+            start,
+            h2,
+            distance,
+            reinserting
+        );
+
+    if (end > start) {
+        hashmap_shift_right(map, start, end);
+    } else {
+        const size_t tail = map->capacity - 1;
+        hashmap_shift_right(map, 0, end);
+        memcpy(map->data, map->data + (tail * map->slot_size), map->slot_size);
+        map->control[0] = map->control[tail];
+        map->distance[0] = map->distance[tail] + 1;
+        hashmap_shift_right(map, start, tail);
+    }
+
+    HashMapSlot slot = hashmap_get_slot_impl(map, start);
+    hashmap_control_set(map, start, h2, distance);
+    memcpy(slot.key, key, map->key_size);
+    memcpy(slot.value, value, map->value_size);
+
+    if (end < start || start < HASHMAP_PROBE_GROUP_SIZE) {
+        memcpy(map->control + map->capacity, map->control, HASHMAP_PROBE_GROUP_SIZE);
+        memcpy(map->distance + map->capacity, map->distance, HASHMAP_PROBE_GROUP_SIZE);
+    }
+
+#ifdef HASHMAP_ENABLE_STATS
+    map->stats.insert_probes += count;
+    map->stats.insert_swaps += count;
+    if (reinserting) {
+        size_t p = start;
+        while (p != end) {
+            p = hashmap_mod_capacity(map, p + 1);
+            if (map->distance[p] % HASHMAP_PROBE_GROUP_SIZE == 0)
+                HASHMAP_STAT_INC(map, groups_scanned_during_reinsertion);
+        }
+    }
+#endif
+    return false;
+}
+
 static inline bool hashmap_put_inner(
     HashMapInternal* map,
     Hash hash,
@@ -482,16 +570,45 @@ static inline bool hashmap_put_inner(
     }
 }
 
-// PUT
-//   │
-//   ├─ hash key once
-//   │
-//   ├─ ideal = hash % capacity
-//   │
-//   ├─ linear probe
-//   │
-//   └─ swap whenever:
-//        incoming_distance > existing_distance
+/*
+ * Start immediately after an empty bucket so no old probe chain crosses
+ * the origin. In these coordinates Robin Hood home buckets are ordered.
+ * Doubling splits this ordered stream into two ordered subsequences.
+ * Each cursor stays at or behind the old position within its half, so
+ * new distances never exceed the original distances.
+ */
+static void hashmap_migrate_double(
+    HashMapInternal* map,
+    uint8_t* old_data,
+    const uint8_t* old_control,
+    size_t capacity,
+    size_t origin
+) {
+    size_t next[2] = {0, capacity};
+    const size_t stride = map->slot_size;
+
+    for (size_t offset = 0; offset < capacity; ++offset) {
+        const size_t i = (origin + offset) & (capacity - 1);
+        if (old_control[i] == HASHMAP_HASH_EMPTY) {
+            continue;
+        }
+
+        uint8_t* src = old_data + (i * stride);
+        const Hash hash = hashmap_calculate_hash(map, src + map->key_offset);
+        const size_t home = hashmap_mod_capacity(map, HASHMAP_HASH_H1(hash) - origin);
+        const size_t half = home >= capacity;
+        const size_t pos = next[half] > home ? next[half] : home;
+        next[half] = pos + 1;
+
+        ASSERT(pos - home <= HASHMAP_MAX_DISTANCE_ALLOWED);
+        const size_t dst = hashmap_mod_capacity(map, origin + pos);
+        hashmap_control_set(map, dst, old_control[i], (uint8_t)(pos - home));
+        memcpy(map->data + (dst * stride), src, stride);
+        HASHMAP_STAT_INC(map, migrated_elements);
+        HASHMAP_STAT_INC(map, entries_reinserted);
+    }
+}
+
 static void hashmap_resize(HashMapInternal* map, size_t new_capacity) {
     // Resize storage
 
@@ -523,13 +640,23 @@ static void hashmap_resize(HashMapInternal* map, size_t new_capacity) {
 
     hashmap_set_load_factor_percent_impl(map, map->load_factor_percent);
 
-    for (size_t i = 0; i < old_capacity; i += 1) {
-        HashMapSlot slot = hashmap_get_slot_inner(map, i, old_data);
-        if (old_control[i] != HASHMAP_HASH_EMPTY) {
-            HASHMAP_STAT_INC(map, migrated_elements);
-            HASHMAP_STAT_INC(map, entries_reinserted);
-            Hash hash = hashmap_calculate_hash(map, slot.key);
-            hashmap_put_inner(map, hash, slot.key, slot.value, true);
+    const uint8_t* empty = NULL;
+    if (new_capacity == 2 * old_capacity && map->len != 0) {
+        empty = memchr(old_control, HASHMAP_HASH_EMPTY, old_capacity);
+    }
+    if (empty != NULL) {
+        const size_t origin = (size_t)(empty - old_control) + 1;
+        hashmap_migrate_double(map, old_data, old_control, old_capacity, origin);
+    } else if (map->len != 0) {
+        // Multi-step reserve or a full old table with no safe split point.
+        for (size_t i = 0; i < old_capacity; i += 1) {
+            HashMapSlot slot = hashmap_get_slot_inner(map, i, old_data);
+            if (old_control[i] != HASHMAP_HASH_EMPTY) {
+                HASHMAP_STAT_INC(map, migrated_elements);
+                HASHMAP_STAT_INC(map, entries_reinserted);
+                Hash hash = hashmap_calculate_hash(map, slot.key);
+                hashmap_put_inner(map, hash, slot.key, slot.value, true);
+            }
         }
     }
     free(old_data);
@@ -701,50 +828,92 @@ bool hashmap_contains_impl(HashMapInternal* map, const void* key) {
 //   │
 //   └─ mark final hole empty
 
+static inline void hashmap_shift_left(HashMapInternal* map, size_t first, size_t last) {
+    const size_t count = last - first;
+
+    if (count == 0) {
+        return;
+    }
+
+    memmove(
+        map->data + (first * map->slot_size),
+        map->data + ((first + 1) * map->slot_size),
+        count * map->slot_size
+    );
+
+    memmove(map->control + first, map->control + first + 1, count);
+    memmove(map->distance + first, map->distance + first + 1, count);
+
+    for (size_t i = first; i < last; ++i) {
+        --map->distance[i];
+    }
+}
+
 bool hashmap_remove_impl(HashMapInternal* map, const void* key) {
     HASHMAP_STAT_INC(map, remove_calls);
-    size_t idx;
-    bool exists = hashmap_lookup(map, key, &idx);
 
-    if (!exists) {
+    size_t start;
+    if (!hashmap_lookup(map, key, &start)) {
         return false;
+    }
+
+    size_t end = hashmap_mod_capacity(map, start + 1);
+
+    /*
+     * Find the first empty slot or resident at its home bucket.
+     */
+    while (true) {
+        uint64_t ctrl;
+        uint64_t dist;
+
+        memcpy(&ctrl, map->control + end, sizeof(ctrl));
+        memcpy(&dist, map->distance + end, sizeof(dist));
+
+        uint64_t stops = hashmap_group_empties(ctrl) | hashmap_group_match(dist, 0);
+
+        if (stops != 0) {
+            size_t offset = __builtin_ctzll(stops) / 8;
+            end = hashmap_mod_capacity(map, end + offset);
+            break;
+        }
+
+        end = hashmap_mod_capacity(map, end + HASHMAP_PROBE_GROUP_SIZE);
+    }
+
+    /*
+     * The entry immediately before the stopping slot becomes empty.
+     */
+    const size_t hole = hashmap_mod_capacity(map, end - 1);
+
+    if (hole >= start) {
+        hashmap_shift_left(map, start, hole);
+    } else {
+        const size_t tail = map->capacity - 1;
+
+        hashmap_shift_left(map, start, tail);
+
+        memcpy(map->data + (tail * map->slot_size), map->data, map->slot_size);
+
+        map->control[tail] = map->control[0];
+        map->distance[tail] = map->distance[0] - 1;
+
+        hashmap_shift_left(map, 0, hole);
+    }
+
+    hashmap_control_set(map, hole, HASHMAP_HASH_EMPTY, 0);
+
+    if (hole < start || start < HASHMAP_PROBE_GROUP_SIZE) {
+        memcpy(map->control + map->capacity, map->control, HASHMAP_PROBE_GROUP_SIZE);
+        memcpy(map->distance + map->capacity, map->distance, HASHMAP_PROBE_GROUP_SIZE);
     }
 
     map->len -= 1;
 
-    while (true) {
-        HASHMAP_STAT_INC(map, remove_probes);
-        // end of cluster
-        if (*(map->control + idx) == HASHMAP_HASH_EMPTY) {
-            return true;
-        }
-        hashmap_control_set(map, idx, HASHMAP_HASH_EMPTY, 0);
+#ifdef HASHMAP_ENABLE_STATS
+    map->stats.remove_probes += hashmap_mod_capacity(map, hole - start) + 1;
+#endif
 
-        size_t next_idx = hashmap_mod_capacity(map, idx + 1);
-
-        if (*(map->control + next_idx) == HASHMAP_HASH_EMPTY) {
-            return true;
-        }
-
-        // how far has the next slot traveled
-        uint8_t next_slot_distance = map->distance[next_idx];
-
-        // next_idx is the ideal position for the next entry
-        if (next_slot_distance == 0) {
-            return true;
-        }
-
-        HashMapSlot slot = hashmap_get_slot_impl(map, idx);
-
-        HashMapSlot next_slot = hashmap_get_slot_impl(map, next_idx);
-
-        // slide back the next idx
-        hashmap_control_set(map, idx, *(map->control + next_idx), *(map->distance + next_idx) - 1);
-        memcpy(slot.key, next_slot.key, map->key_size);
-        memcpy(slot.value, next_slot.value, map->value_size);
-
-        idx = next_idx;
-    }
+    return true;
 }
 
 #ifdef HASHMAP_ENABLE_STATS
